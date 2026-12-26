@@ -1,0 +1,1820 @@
+openapi: 3.1.0
+info:
+  title: WS-10 · MS-A — API de Rastreamento de Encomendas
+  version: 1.0.0
+  description: |
+    Porta de entrada do produto WS-10: cadastro de remetentes e pacotes, ingestão
+    de eventos de movimentação e consulta do estado atual.
+
+    ## Dois instantes em todo evento
+    - **`ocorridoEm`**: instante do fato, informado pela **origem** (coletor, esteira,
+      app do entregador). A linha do tempo é ordenada por ele.
+    - **`recebidoEm`**: instante em que o **servidor** recebeu o evento. Nunca é aceito
+      na entrada; é sempre carimbado pelo servidor e serve para auditoria.
+
+    Os dois aparecem obrigatoriamente em toda resposta de evento. Todo instante é UTC
+    em ISO 8601 com fuso explícito.
+
+    ## Eventos fora de ordem e duplicados
+    - Um evento com `ocorridoEm` anterior ao último conhecido **é aceito**, entra na
+      posição correta e recebe `foraDeOrdem: true`; o estado vigente **não** retrocede.
+    - O estado é recalculado a partir da linha do tempo completa a cada ingestão.
+    - Duplicata (mesmo `idOrigem`, ou mesma chave natural pacote + tipo + unidade +
+      `ocorridoEm`) responde **200** com o registro existente. A unicidade é garantida
+      por restrição no banco.
+
+    ## Autenticação (dois planos)
+    - **Gestão** (pessoa no painel): sessão BetterAuth em cookie. Cadastro e login em
+      `/api/auth/*`; criação e revogação de chaves e cadastro de remetente.
+    - **Consumo** (sistema cliente): `Authorization: Bearer <chave de API>`.
+    - Os dois resolvem para o **mesmo dono** e o mesmo papel (`remetente` ou `operador`).
+    - Recurso de outro remetente responde **404**, nunca 403.
+
+    Rotas marcadas com a tag **Público** não exigem autenticação.
+servers:
+  - url: http://localhost:3000
+    description: Docker Compose / desenvolvimento local
+
+tags:
+  - name: Público
+    description: Rotas sem autenticação
+  - name: Autenticação
+    description: Rotas do BetterAuth (gestão). Devolvem o cookie de sessão.
+  - name: Remetentes
+  - name: Chaves de API
+    description: Gestão das chaves (exige sessão; chave de API não é aceita)
+  - name: Pacotes
+  - name: Eventos
+  - name: Previsão e tentativas
+  - name: Ocorrências
+  - name: Rotas
+
+paths:
+  /health:
+    get:
+      tags: [ Público ]
+      summary: Verificação de vida
+      security: []
+      responses:
+        '200':
+          description: API no ar
+          content:
+            application/json:
+              example: { status: ok, servico: ms-a-rest, uptimeSegundos: 42, agora: '2026-10-09T15:00:00.000Z' }
+
+  /v1/rastreio/{codigo}:
+    get:
+      tags: [ Público ]
+      summary: Rastreio público com visão reduzida
+      description: |
+        Para o destinatário final, que não é cliente da plataforma. Não devolve dados do
+        remetente, endereço completo do destinatário, valor declarado nem identificadores
+        internos. Eventos ignorados no cálculo do estado não aparecem.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/CodigoRastreio'
+      responses:
+        '200':
+          description: Rastreio
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RastreioPublico' }
+              example:
+                codigoRastreio: WS629271200BR
+                estado: entregue
+                servico: padrao
+                destino: { municipio: Vilhena, uf: RO }
+                localAtual: { nome: CDD Vilhena, municipio: Vilhena, uf: RO }
+                despachadoEm: '2026-10-07T23:00:00.000Z'
+                entregueEm: '2026-10-09T03:30:00.000Z'
+                entregaPrevista: '2026-10-09T04:00:00.000Z'
+                eventos:
+                  - { tipo: coletado, local: { nome: Agência de Coleta Cuiabá, municipio: Cuiabá, uf: MT }, ocorridoEm: '2026-10-08T01:00:00.000Z' }
+                  - { tipo: entregue, local: { nome: CDD Vilhena, municipio: Vilhena, uf: RO }, ocorridoEm: '2026-10-09T03:30:00.000Z' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+        '422': { $ref: '#/components/responses/EntradaInvalida' }
+
+  /api/auth/sign-up/email:
+    post:
+      tags: [ Autenticação ]
+      summary: Cadastro de usuário (BetterAuth)
+      description: Todo usuário novo recebe o papel `remetente`. O papel `operador` é atribuído administrativamente.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ name, email, password ]
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8 }
+            example: { name: Minha Loja, email: minhaloja@exemplo.com, password: senhaforte123 }
+      responses:
+        '200':
+          description: Usuário criado; cookie de sessão em `Set-Cookie`
+          headers:
+            Set-Cookie: { schema: { type: string }, description: better-auth.session_token=... }
+          content:
+            application/json:
+              example:
+                token: Rk0zQ2p1bW9fZXhlbXBsbw
+                user:
+                  name: Minha Loja
+                  email: minhaloja@exemplo.com
+                  emailVerified: false
+                  image: null
+                  createdAt: 2026-10-19T12:30:05.347Z
+                  updatedAt: 2026-10-19T12:30:05.347Z
+                  role: remetente
+                  id: 0040d487-ba90-44b7-8c29-6dd577ad1e98
+        '422': { description: E-mail já cadastrado ou dados inválidos }
+
+  /api/auth/sign-in/email:
+    post:
+      tags: [ Autenticação ]
+      summary: Login (BetterAuth)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ email, password ]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+            example: { email: loja@ws10.dev, password: loja12345 }
+      responses:
+        '200':
+          description: Sessão criada; cookie em `Set-Cookie`
+          headers:
+            Set-Cookie: { schema: { type: string } }
+          content:
+            application/json:
+              example:
+                redirect: false
+                token: Rk0zQ2p1bW9fZXhlbXBsbw
+                user:
+                  name: Loja Exemplo
+                  email: loja@ws10.dev
+                  emailVerified: false
+                  image: null
+                  createdAt: 2026-10-19T12:28:07.061Z
+                  updatedAt: 2026-10-19T12:28:07.061Z
+                  role: remetente
+                  id: ee008d05-a34d-4d28-aecf-3e513063dfa5
+        '401': { description: Credenciais inválidas }
+
+  /api/auth/sign-out:
+    post:
+      tags: [ Autenticação ]
+      summary: Encerra a sessão (revogação imediata, vale para os três serviços)
+      security:
+        - sessao: []
+      responses:
+        '200': { description: Sessão encerrada, content: { application/json: { example: { success: true } } } }
+
+  /api/auth/get-session:
+    get:
+      tags: [ Autenticação ]
+      summary: Sessão atual
+      security:
+        - sessao: []
+      responses:
+        '200': { description: Sessão e usuário (inclui `role`), ou null, content: { application/json: { example: { session: { expiresAt: 2026-10-26T12:30:05.581Z, token: Rk0zQ2p1bW9fZXhlbXBsbw, createdAt: 2026-10-19T12:30:05.581Z, updatedAt: 2026-10-19T12:30:05.581Z, ipAddress: null, userAgent: curl/8.9.1, userId: ee008d05-a34d-4d28-aecf-3e513063dfa5, id: 56188418-bd5e-4a0f-8ac1-bfd7b196fd22 }, user: { name: Loja Exemplo, email: loja@ws10.dev, emailVerified: false, image: null, createdAt: 2026-10-19T12:28:07.061Z, updatedAt: 2026-10-19T12:28:07.061Z, role: remetente, id: ee008d05-a34d-4d28-aecf-3e513063dfa5 } } } } }
+
+  /v1/remetentes:
+    post:
+      tags: [ Remetentes ]
+      summary: Cadastra o remetente do usuário logado
+      description: Rota de gestão, exige sessão. Um usuário responde por um único remetente.
+      security:
+        - sessao: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RemetenteEntrada' }
+            example:
+              razaoSocial: Minha Loja LTDA
+              documento: '11222333000181'
+              limiarNotificacaoHoras: 6
+              prazosPorServico: { padrao: 120, expresso: 48 }
+      responses:
+        '201':
+          description: Remetente cadastrado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Remetente' }
+              example:
+                id: 3656d018-d417-437a-80b5-4db301e8c55f
+                razaoSocial: Minha Loja LTDA
+                documento: "11792413005636"
+                limiarNotificacaoHoras: 6
+                prazosPorServico:
+                  padrao: 120
+                  expresso: 48
+                criadoEm: 2026-10-19T12:30:06.476Z
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+        '409':
+          description: Usuário já tem remetente, ou documento já cadastrado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Erro' }
+              example: { erro: remetente_ja_cadastrado, mensagem: Este usuário já possui um remetente cadastrado }
+        '422': { $ref: '#/components/responses/EntradaInvalida' }
+
+  /v1/remetentes/eu:
+    get:
+      tags: [ Remetentes ]
+      summary: Remetente do ator autenticado
+      security:
+        - sessao: []
+        - chaveApi: []
+      responses:
+        '200':
+          description: Remetente
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Remetente' }
+              example:
+                id: 6869bcce-d44a-4c82-8698-de9c8c6d5759
+                razaoSocial: Loja Exemplo LTDA
+                documento: "12345678000190"
+                limiarNotificacaoHoras: 4
+                prazosPorServico:
+                  padrao: 120
+                  expresso: 48
+                criadoEm: 2026-10-19T12:28:07.188Z
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+
+  /v1/chaves:
+    post:
+      tags: [ Chaves de API ]
+      summary: Cria uma chave de API
+      description: |
+        O `segredo` é devolvido **uma única vez**, nesta resposta. No banco fica apenas o
+        hash SHA-256; o `prefixo` permite reconhecer a chave sem revelar o segredo.
+        A chave herda o papel do dono.
+      security:
+        - sessao: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ nome ]
+              properties:
+                nome: { type: string, maxLength: 100 }
+                escopo: { $ref: '#/components/schemas/EscopoChave' }
+            example: { nome: erp-producao, escopo: leitura_escrita }
+      responses:
+        '201':
+          description: Chave criada
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ChaveApi'
+                  - type: object
+                    required: [ segredo ]
+                    properties:
+                      segredo: { type: string, description: Exibido apenas agora }
+              example:
+                id: 6f1c2a8e-3b7d-4c1a-9e0f-1a2b3c4d5e6f
+                nome: erp-producao
+                prefixo: ws10_af4be89c
+                escopo: leitura_escrita
+                ativa: true
+                ultimoUsoEm: null
+                criadaEm: '2026-10-09T15:00:00.000Z'
+                revogadaEm: null
+                revogadaPorId: null
+                segredo: ws10_af4be89c_nlbM4sUNSnC1TLW6sVYeK7N6TwtgOryqP9SH02TurwE
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+        '422': { $ref: '#/components/responses/EntradaInvalida' }
+    get:
+      tags: [ Chaves de API ]
+      summary: Lista as chaves do dono, sem os segredos
+      security:
+        - sessao: []
+      parameters:
+        - $ref: '#/components/parameters/Limite'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Página de chaves
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ dados, paginaInfo ]
+                properties:
+                  dados: { type: array, items: { $ref: '#/components/schemas/ChaveApi' } }
+                  paginaInfo: { $ref: '#/components/schemas/PaginaInfo' }
+              example:
+                dados:
+                  - id: 56c5b6b4-31dd-4b37-8acc-9fd2b55098f2
+                    nome: erp-homologacao
+                    prefixo: ws10_974e7fed
+                    escopo: leitura
+                    ativa: true
+                    ultimoUsoEm: null
+                    criadaEm: 2026-10-19T12:30:06.576Z
+                    revogadaEm: null
+                    revogadaPorId: null
+                  - id: 4ba28076-c7cf-4e2b-a0a5-6afcdfa76a42
+                    nome: painel-somente-leitura
+                    prefixo: ws10_59378e21
+                    escopo: leitura
+                    ativa: true
+                    ultimoUsoEm: null
+                    criadaEm: 2026-10-19T12:28:07.211Z
+                    revogadaEm: null
+                    revogadaPorId: null
+                paginaInfo:
+                  temProxima: true
+                  cursorFinal: NGJhMjgwNzYtYzdjZi00ZTJiLWEwYTUtNmFmY2RmYTc2YTQy
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+
+  /v1/chaves/{id}:
+    delete:
+      tags: [ Chaves de API ]
+      summary: Revoga uma chave imediatamente
+      description: Registra quando e por quem foi revogada. Revogar de novo é idempotente. Chave de outro dono responde 404.
+      security:
+        - sessao: []
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Chave revogada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChaveApi' }
+              example:
+                id: 56c5b6b4-31dd-4b37-8acc-9fd2b55098f2
+                nome: erp-homologacao
+                prefixo: ws10_974e7fed
+                escopo: leitura
+                ativa: false
+                ultimoUsoEm: null
+                criadaEm: 2026-10-19T12:30:06.576Z
+                revogadaEm: 2026-10-19T12:30:06.632Z
+                revogadaPorId: ee008d05-a34d-4d28-aecf-3e513063dfa5
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+
+  /v1/pacotes:
+    post:
+      tags: [ Pacotes ]
+      summary: Despacha um pacote e devolve o código de rastreio
+      description: |
+        Papel `remetente`. A unidade de destino e a rota planejada são derivadas do endereço;
+        a primeira previsão (motivo `despacho`) é calculada pela rota e pelo tempo médio de
+        cada trecho.
+      security:
+        - chaveApi: []
+        - sessao: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PacoteEntrada' }
+            example:
+              unidadeOrigem: COL-CGB
+              servico: padrao
+              destinatario: { nome: Maria da Silva }
+              endereco: { logradouro: Av. Major Amarante, numero: '1500', bairro: Centro, municipio: Vilhena, uf: RO, cep: '76980000' }
+              pesoGramas: 1200
+              dimensoes: { alturaCm: 10, larguraCm: 20, comprimentoCm: 30 }
+              valorDeclarado: 249.9
+      responses:
+        '201':
+          description: Pacote despachado
+          headers:
+            Location: { schema: { type: string }, description: '/v1/pacotes/{codigo}' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Pacote' }
+              example:
+                id: 27b41723-70c0-4cd5-836c-f69b90039c8a
+                codigoRastreio: WS926052407BR
+                estado: criado
+                servico: padrao
+                remetente:
+                  id: 6869bcce-d44a-4c82-8698-de9c8c6d5759
+                  razaoSocial: Loja Exemplo LTDA
+                destinatario:
+                  nome: Maria da Silva
+                  documento: null
+                  endereco:
+                    logradouro: Av. Major Amarante
+                    numero: "1500"
+                    complemento: null
+                    bairro: Centro
+                    municipio: Vilhena
+                    uf: RO
+                    cep: "76980000"
+                pesoGramas: 1200
+                dimensoes:
+                  alturaCm: 10
+                  larguraCm: 20
+                  comprimentoCm: 30
+                valorDeclarado: 249.9
+                unidadeOrigem:
+                  id: 7189535c-85d3-4677-aa5b-34fc50b1ebfb
+                  codigo: COL-CGB
+                  nome: Agência de Coleta Cuiabá
+                  tipo: coleta
+                  municipio: Cuiabá
+                  uf: MT
+                unidadeDestino:
+                  id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                  codigo: CDD-VHA
+                  nome: CDD Vilhena
+                  tipo: distribuicao
+                  municipio: Vilhena
+                  uf: RO
+                unidadeAtual: null
+                rotaId: 1375d4c9-f2d7-47dd-b7bb-75812e9cf3f5
+                despachadoEm: 2026-10-19T12:30:06.777Z
+                prazoEntregaEm: 2026-10-24T12:30:06.777Z
+                entregueEm: null
+                ultimoEventoEm: null
+                canceladoEm: null
+                redirecionadoEm: null
+                ultimoEvento: null
+                previsaoVigente:
+                  id: 15c3b2b9-4426-4467-b7c2-a163e4a3684a
+                  entregaPrevista: 2026-10-21T03:15:28.139Z
+                  calculadaEm: 2026-10-19T12:30:06.777Z
+                  motivo: despacho
+                  entregaPrevistaAnterior: null
+                  diferencaHorasVersaoAnterior: null
+                  acimaDoLimiar: false
+                ocorrenciasAbertas: []
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+        '422': { $ref: '#/components/responses/EntradaInvalida' }
+    get:
+      tags: [ Pacotes ]
+      summary: Lista pacotes (paginação por cursor)
+      description: O remetente vê os próprios pacotes; o operador vê a malha inteira.
+      security:
+        - chaveApi: []
+        - sessao: []
+      parameters:
+        - $ref: '#/components/parameters/Limite'
+        - $ref: '#/components/parameters/Cursor'
+        - { name: estado, in: query, schema: { $ref: '#/components/schemas/EstadoPacote' } }
+        - { name: ufDestino, in: query, schema: { type: string, pattern: '^[A-Z]{2}$' }, example: RO }
+        - { name: municipioDestino, in: query, schema: { type: string }, example: Vilhena }
+        - { name: despachadoDe, in: query, schema: { type: string, format: date-time } }
+        - { name: despachadoAte, in: query, schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: Página de pacotes, do mais recente para o mais antigo
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ dados, paginaInfo ]
+                properties:
+                  dados: { type: array, items: { $ref: '#/components/schemas/PacoteResumo' } }
+                  paginaInfo: { $ref: '#/components/schemas/PaginaInfo' }
+              example:
+                dados:
+                  - id: 27b41723-70c0-4cd5-836c-f69b90039c8a
+                    codigoRastreio: WS926052407BR
+                    estado: criado
+                    servico: padrao
+                    destino:
+                      municipio: Vilhena
+                      uf: RO
+                    unidadeAtual: null
+                    despachadoEm: 2026-10-19T12:30:06.777Z
+                    ultimoEventoEm: null
+                    entregueEm: null
+                  - id: 74eafc1a-76a7-40bc-9449-f2171d4e60df
+                    codigoRastreio: WS227270355BR
+                    estado: criado
+                    servico: padrao
+                    destino:
+                      municipio: Vilhena
+                      uf: RO
+                    unidadeAtual: null
+                    despachadoEm: 2026-10-19T12:28:06.017Z
+                    ultimoEventoEm: null
+                    entregueEm: null
+                paginaInfo:
+                  temProxima: true
+                  cursorFinal: NzRlYWZjMWEtNzZhNy00MGJjLTk0NDktZjIxNzFkNGU2MGRm
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '422': { $ref: '#/components/responses/EntradaInvalida' }
+
+  /v1/pacotes/{codigo}:
+    parameters:
+      - $ref: '#/components/parameters/CodigoRastreio'
+    get:
+      tags: [ Pacotes ]
+      summary: Estado atual consolidado
+      description: Último evento, unidade atual, previsão vigente e ocorrências abertas.
+      security:
+        - chaveApi: []
+        - sessao: []
+      responses:
+        '200':
+          description: Pacote
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Pacote' }
+              example:
+                id: 25ff25f0-06c3-4839-9a12-9e143281ef45
+                codigoRastreio: WS971603692BR
+                estado: tentativa_frustrada
+                servico: padrao
+                remetente:
+                  id: 6869bcce-d44a-4c82-8698-de9c8c6d5759
+                  razaoSocial: Loja Exemplo LTDA
+                destinatario:
+                  nome: Destinatário 9
+                  documento: null
+                  endereco:
+                    logradouro: Av. Major Amarante
+                    numero: "1500"
+                    complemento: null
+                    bairro: Centro
+                    municipio: Vilhena
+                    uf: RO
+                    cep: "76980000"
+                pesoGramas: 833
+                dimensoes:
+                  alturaCm: 10
+                  larguraCm: 20
+                  comprimentoCm: 30
+                valorDeclarado: 109
+                unidadeOrigem:
+                  id: 7189535c-85d3-4677-aa5b-34fc50b1ebfb
+                  codigo: COL-CGB
+                  nome: Agência de Coleta Cuiabá
+                  tipo: coleta
+                  municipio: Cuiabá
+                  uf: MT
+                unidadeDestino:
+                  id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                  codigo: CDD-VHA
+                  nome: CDD Vilhena
+                  tipo: distribuicao
+                  municipio: Vilhena
+                  uf: RO
+                unidadeAtual:
+                  id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                  codigo: CDD-VHA
+                  nome: CDD Vilhena
+                  tipo: distribuicao
+                  municipio: Vilhena
+                  uf: RO
+                rotaId: 1375d4c9-f2d7-47dd-b7bb-75812e9cf3f5
+                despachadoEm: 2026-10-18T02:28:06.017Z
+                prazoEntregaEm: 2026-10-23T02:28:06.017Z
+                entregueEm: null
+                ultimoEventoEm: 2026-10-19T10:28:06.017Z
+                canceladoEm: null
+                redirecionadoEm: null
+                ultimoEvento:
+                  id: 108539e3-4aa4-479d-9ebe-5f6278d5f4ff
+                  idOrigem: null
+                  tipo: tentativa_frustrada
+                  unidade:
+                    id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                    codigo: CDD-VHA
+                    nome: CDD Vilhena
+                    tipo: distribuicao
+                    municipio: Vilhena
+                    uf: RO
+                  latitude: -12.7406
+                  longitude: -60.1458
+                  ocorridoEm: 2026-10-19T10:28:06.017Z
+                  recebidoEm: 2026-10-19T10:30:06.017Z
+                  foraDeOrdem: false
+                  suspeito: false
+                  aplicado: true
+                  origem: app-entregador
+                  recebedor: null
+                  duplicatasRecebidas: 0
+                previsaoVigente:
+                  id: 0814ccf4-9a58-415e-8fa9-411843925c19
+                  entregaPrevista: 2026-10-20T08:28:06.017Z
+                  calculadaEm: 2026-10-19T10:30:06.017Z
+                  motivo: tentativa_frustrada
+                  entregaPrevistaAnterior: 2026-10-19T07:58:06.017Z
+                  diferencaHorasVersaoAnterior: 24.5
+                  acimaDoLimiar: true
+                ocorrenciasAbertas: []
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+    delete:
+      tags: [ Pacotes ]
+      summary: Cancela um pacote ainda não coletado
+      description: Só enquanto o estado for `criado`. Cancelar de novo é idempotente.
+      security:
+        - chaveApi: []
+        - sessao: []
+      responses:
+        '200':
+          description: Pacote cancelado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Pacote' }
+              example:
+                id: 27b41723-70c0-4cd5-836c-f69b90039c8a
+                codigoRastreio: WS926052407BR
+                estado: cancelado
+                servico: padrao
+                remetente:
+                  id: 6869bcce-d44a-4c82-8698-de9c8c6d5759
+                  razaoSocial: Loja Exemplo LTDA
+                destinatario:
+                  nome: Maria da Silva
+                  documento: null
+                  endereco:
+                    logradouro: Av. Major Amarante
+                    numero: "1500"
+                    complemento: null
+                    bairro: Centro
+                    municipio: Vilhena
+                    uf: RO
+                    cep: "76980000"
+                pesoGramas: 1200
+                dimensoes:
+                  alturaCm: 10
+                  larguraCm: 20
+                  comprimentoCm: 30
+                valorDeclarado: 249.9
+                unidadeOrigem:
+                  id: 7189535c-85d3-4677-aa5b-34fc50b1ebfb
+                  codigo: COL-CGB
+                  nome: Agência de Coleta Cuiabá
+                  tipo: coleta
+                  municipio: Cuiabá
+                  uf: MT
+                unidadeDestino:
+                  id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                  codigo: CDD-VHA
+                  nome: CDD Vilhena
+                  tipo: distribuicao
+                  municipio: Vilhena
+                  uf: RO
+                unidadeAtual: null
+                rotaId: 1375d4c9-f2d7-47dd-b7bb-75812e9cf3f5
+                despachadoEm: 2026-10-19T12:30:06.777Z
+                prazoEntregaEm: 2026-10-24T12:30:06.777Z
+                entregueEm: null
+                ultimoEventoEm: null
+                canceladoEm: 2026-10-19T12:30:07.030Z
+                redirecionadoEm: null
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+        '409':
+          description: Pacote já coletado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Erro' }
+              example: { erro: cancelamento_indisponivel, mensagem: Pacote em "em_transito" já foi coletado e não pode ser cancelado, detalhes: { estadoAtual: em_transito } }
+
+  /v1/pacotes/{codigo}/eventos:
+    parameters:
+      - $ref: '#/components/parameters/CodigoRastreio'
+    get:
+      tags: [ Eventos ]
+      summary: Linha do tempo ordenada por ocorridoEm (paginada)
+      security:
+        - chaveApi: []
+        - sessao: []
+      parameters:
+        - { name: limite, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Página da linha do tempo
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ codigoRastreio, estado, dados, paginaInfo ]
+                properties:
+                  codigoRastreio: { type: string }
+                  estado: { $ref: '#/components/schemas/EstadoPacote' }
+                  dados: { type: array, items: { $ref: '#/components/schemas/Evento' } }
+                  paginaInfo: { $ref: '#/components/schemas/PaginaInfo' }
+              example:
+                codigoRastreio: WS221590541BR
+                estado: entregue
+                dados:
+                  - id: 604f781a-578d-4522-a08c-67f58f0d829d
+                    idOrigem: WS221590541BR-chegou_em_unidade-CDD-VHA-6
+                    tipo: chegou_em_unidade
+                    unidade:
+                      id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                      codigo: CDD-VHA
+                      nome: CDD Vilhena
+                      tipo: distribuicao
+                      municipio: Vilhena
+                      uf: RO
+                    latitude: -12.7406
+                    longitude: -60.1458
+                    ocorridoEm: 2026-10-18T20:28:06.017Z
+                    recebidoEm: 2026-10-18T20:30:06.017Z
+                    foraDeOrdem: false
+                    suspeito: false
+                    aplicado: true
+                    origem: seed
+                    recebedor: null
+                    duplicatasRecebidas: 0
+                  - id: b8212885-40de-46c9-9ee3-958576fe1343
+                    idOrigem: WS221590541BR-saiu_para_entrega-CDD-VHA-8
+                    tipo: saiu_para_entrega
+                    unidade:
+                      id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                      codigo: CDD-VHA
+                      nome: CDD Vilhena
+                      tipo: distribuicao
+                      municipio: Vilhena
+                      uf: RO
+                    latitude: -12.7406
+                    longitude: -60.1458
+                    ocorridoEm: 2026-10-18T21:58:06.017Z
+                    recebidoEm: 2026-10-19T01:30:06.017Z
+                    foraDeOrdem: true
+                    suspeito: false
+                    aplicado: true
+                    origem: seed
+                    recebedor: null
+                    duplicatasRecebidas: 0
+                paginaInfo:
+                  temProxima: false
+                  cursorFinal: ZGU0NjQ3YWQtN2M4NS00MmRmLWE0MzMtZGM2ZmIwMjNjMTA2
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+    post:
+      tags: [ Eventos ]
+      summary: Ingere um evento de movimentação
+      description: |
+        Papel `operador`. Responde **202** com o evento e o estado resultante, ou **200** se
+        for duplicata (o registro existente é devolvido e `duplicatasRecebidas` aumenta).
+
+        Evento com `ocorridoEm` anterior ao último conhecido é aceito, marcado
+        `foraDeOrdem` e não retrocede o estado. Evento que chega mais de
+        `LIMITE_ATRASO_CHEGADA_HORAS` depois de ocorrer é marcado `suspeito` e abre uma
+        ocorrência. Evento no futuro além da tolerância de relógio responde 422.
+      security:
+        - chaveApi: []
+        - sessao: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventoEntrada' }
+            examples:
+              normal:
+                summary: Chegada em unidade
+                value:
+                  idOrigem: esteira-cte-pla-000123
+                  tipo: chegou_em_unidade
+                  unidade: CTE-PLA
+                  ocorridoEm: '2026-10-09T14:32:07.412Z'
+                  origem: esteira-cte-pla
+              foraDeOrdem:
+                summary: Fora de ordem — "saiu_para_entrega" sincronizado depois do "entregue"
+                value:
+                  idOrigem: app-entregador-77-0042
+                  tipo: saiu_para_entrega
+                  unidade: CDD-VHA
+                  ocorridoEm: '2026-10-09T08:10:00.000Z'
+                  origem: app-entregador-77
+      responses:
+        '202':
+          description: Evento aceito
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultadoIngestao' }
+              examples:
+                aceito:
+                  summary: Evento novo
+                  value:
+                    duplicado: false
+                    evento:
+                      id: 0b9c7f5e-1d2a-4f3b-8c4d-5e6f7a8b9c0d
+                      idOrigem: esteira-cte-pla-000123
+                      tipo: chegou_em_unidade
+                      unidade: { id: 3d6f..., codigo: CTE-PLA, nome: Centro de Triagem Pontes e Lacerda, tipo: triagem, municipio: Pontes e Lacerda, uf: MT }
+                      latitude: -15.2261
+                      longitude: -59.3353
+                      ocorridoEm: '2026-10-09T14:32:07.412Z'
+                      recebidoEm: '2026-10-09T14:32:09.001Z'
+                      foraDeOrdem: false
+                      suspeito: false
+                      aplicado: true
+                      origem: esteira-cte-pla
+                      recebedor: null
+                      duplicatasRecebidas: 0
+                    pacote:
+                      codigoRastreio: WS228396295BR
+                      estadoAnterior: em_transito
+                      estado: em_unidade
+                      unidadeAtual: { id: 3d6f..., codigo: CTE-PLA, nome: Centro de Triagem Pontes e Lacerda, tipo: triagem, municipio: Pontes e Lacerda, uf: MT }
+                      previsaoVigente: { id: 9a..., entregaPrevista: '2026-10-10T05:32:07.412Z', calculadaEm: '2026-10-09T14:32:09.001Z', motivo: novo_evento, entregaPrevistaAnterior: '2026-10-10T06:00:00.000Z', diferencaHorasVersaoAnterior: -0.46, acimaDoLimiar: false }
+                foraDeOrdem:
+                  summary: Fora de ordem — aceito, estado não retrocede
+                  value:
+                    duplicado: false
+                    evento:
+                      id: 7e1d2c3b-4a59-4687-9a0b-1c2d3e4f5a6b
+                      idOrigem: app-entregador-77-0042
+                      tipo: saiu_para_entrega
+                      unidade: { id: 5a1b..., codigo: CDD-VHA, nome: CDD Vilhena, tipo: distribuicao, municipio: Vilhena, uf: RO }
+                      latitude: -12.7406
+                      longitude: -60.1458
+                      ocorridoEm: '2026-10-09T08:10:00.000Z'
+                      recebidoEm: '2026-10-09T11:42:51.008Z'
+                      foraDeOrdem: true
+                      suspeito: false
+                      aplicado: true
+                      origem: app-entregador-77
+                      recebedor: null
+                      duplicatasRecebidas: 0
+                    pacote:
+                      codigoRastreio: WS629271200BR
+                      estadoAnterior: entregue
+                      estado: entregue
+                      unidadeAtual: { id: 5a1b..., codigo: CDD-VHA, nome: CDD Vilhena, tipo: distribuicao, municipio: Vilhena, uf: RO }
+                      previsaoVigente: null
+        '200':
+          description: Duplicata reconhecida — nenhum registro novo foi criado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultadoIngestao' }
+              example:
+                duplicado: true
+                evento:
+                  id: de4647ad-7c85-42df-a433-dc6fb023c106
+                  idOrigem: WS221590541BR-entregue-CDD-VHA-7
+                  tipo: entregue
+                  unidade:
+                    id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                    codigo: CDD-VHA
+                    nome: CDD Vilhena
+                    tipo: distribuicao
+                    municipio: Vilhena
+                    uf: RO
+                  latitude: -12.7406
+                  longitude: -60.1458
+                  ocorridoEm: 2026-10-19T00:58:06.017Z
+                  recebidoEm: 2026-10-19T01:00:06.017Z
+                  foraDeOrdem: false
+                  suspeito: false
+                  aplicado: true
+                  origem: seed
+                  recebedor: Próprio destinatário
+                  duplicatasRecebidas: 1
+                pacote:
+                  codigoRastreio: WS221590541BR
+                  estado: entregue
+                  unidadeAtual:
+                    id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                    codigo: CDD-VHA
+                    nome: CDD Vilhena
+                    tipo: distribuicao
+                    municipio: Vilhena
+                    uf: RO
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+        '409':
+          description: Transição de estado inválida, ou pacote cancelado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Erro' }
+              example: { erro: transicao_invalida, mensagem: 'Transição inválida: entregue → em_transito (evento saiu_da_unidade)', detalhes: { estadoAtual: entregue, tipoEvento: saiu_da_unidade } }
+        '422':
+          description: Entrada inválida ou evento no futuro
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Erro' }
+              example: { erro: evento_no_futuro, mensagem: ocorridoEm está mais de 300s à frente do relógio do servidor, detalhes: { ocorridoEm: '2026-10-10T00:00:00.000Z', recebidoEm: '2026-10-09T15:00:00.000Z' } }
+
+  /v1/eventos/lote:
+    post:
+      tags: [ Eventos ]
+      summary: Ingere um lote de eventos de várias origens
+      description: |
+        Papel `operador`. Cada item é validado e processado de forma independente: um item
+        ruim é rejeitado com o motivo e **não** derruba o lote. Reenviar o mesmo lote é
+        seguro: os itens voltam como `duplicado` e a linha do tempo não muda.
+      security:
+        - chaveApi: []
+        - sessao: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ eventos ]
+              properties:
+                eventos:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items: { $ref: '#/components/schemas/EventoLoteEntrada' }
+            example:
+              eventos:
+                - { codigoRastreio: WS688240716BR, idOrigem: lote-1-a, tipo: chegou_em_unidade, unidade: CTE-PLA, ocorridoEm: '2026-10-09T14:00:00.000Z', origem: esteira-cte-pla }
+                - { codigoRastreio: WS688240716BR, idOrigem: lote-1-a, tipo: chegou_em_unidade, unidade: CTE-PLA, ocorridoEm: '2026-10-09T14:00:00.000Z', origem: esteira-cte-pla }
+                - { codigoRastreio: WS000000000BR, tipo: coletado, unidade: COL-CGB, ocorridoEm: '2026-10-09T14:00:00.000Z', origem: coletor-9 }
+      responses:
+        '200':
+          description: Relatório item a item
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RelatorioLote' }
+              example:
+                recebidoEm: '2026-10-09T15:00:00.000Z'
+                total: 3
+                aceitos: 1
+                duplicados: 1
+                rejeitados: 1
+                resultados:
+                  - { indice: 0, status: aceito, codigoRastreio: WS688240716BR, duplicado: false, evento: { id: '…', tipo: chegou_em_unidade, ocorridoEm: '2026-10-09T14:00:00.000Z', recebidoEm: '2026-10-09T15:00:00.000Z', foraDeOrdem: false }, pacote: { codigoRastreio: WS688240716BR, estadoAnterior: em_transito, estado: em_unidade } }
+                  - { indice: 1, status: duplicado, codigoRastreio: WS688240716BR, duplicado: true, evento: { id: '…', tipo: chegou_em_unidade, ocorridoEm: '2026-10-09T14:00:00.000Z', recebidoEm: '2026-10-09T15:00:00.000Z', duplicatasRecebidas: 1 }, pacote: { codigoRastreio: WS688240716BR, estado: em_unidade } }
+                  - { indice: 2, status: rejeitado, codigoRastreio: WS000000000BR, motivo: { erro: nao_encontrado, mensagem: Pacote WS000000000BR não encontrado } }
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+        '422': { $ref: '#/components/responses/EntradaInvalida' }
+
+  /v1/pacotes/{codigo}/previsao:
+    get:
+      tags: [ Previsão e tentativas ]
+      summary: Previsão vigente e histórico de recálculos
+      description: |
+        A previsão é derivada da rota planejada e do tempo médio observado por trecho. Cada
+        recálculo preserva a versão anterior, o instante e o motivo. `acimaDoLimiar` indica
+        variação maior que o limiar do remetente (candidata a `pacote.previsao_alterada`).
+      security:
+        - chaveApi: []
+        - sessao: []
+      parameters:
+        - $ref: '#/components/parameters/CodigoRastreio'
+        - $ref: '#/components/parameters/Limite'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Previsão
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ codigoRastreio, estado, prazoEntregaEm, vigente, historico, paginaInfo ]
+                properties:
+                  codigoRastreio: { type: string }
+                  estado: { $ref: '#/components/schemas/EstadoPacote' }
+                  prazoEntregaEm: { type: string, format: date-time }
+                  vigente: { oneOf: [ { $ref: '#/components/schemas/Previsao' }, { type: 'null' } ] }
+                  historico: { type: array, items: { $ref: '#/components/schemas/Previsao' } }
+                  paginaInfo: { $ref: '#/components/schemas/PaginaInfo' }
+              example:
+                codigoRastreio: WS997015800BR
+                estado: em_unidade
+                prazoEntregaEm: 2026-10-23T16:28:06.017Z
+                vigente:
+                  id: 889645d0-3180-490a-86c7-3047879a4465
+                  entregaPrevista: 2026-10-19T22:58:06.017Z
+                  calculadaEm: 2026-10-19T00:00:06.017Z
+                  motivo: atraso_trecho
+                  entregaPrevistaAnterior: 2026-10-19T21:28:06.017Z
+                  diferencaHorasVersaoAnterior: 1.5
+                  acimaDoLimiar: false
+                historico:
+                  - id: 889645d0-3180-490a-86c7-3047879a4465
+                    entregaPrevista: 2026-10-19T22:58:06.017Z
+                    calculadaEm: 2026-10-19T00:00:06.017Z
+                    motivo: atraso_trecho
+                    entregaPrevistaAnterior: 2026-10-19T21:28:06.017Z
+                    diferencaHorasVersaoAnterior: 1.5
+                    acimaDoLimiar: false
+                  - id: 0749e942-b02c-47ca-8c3f-9423aa91e2ed
+                    entregaPrevista: 2026-10-19T21:28:06.017Z
+                    calculadaEm: 2026-10-18T19:30:06.017Z
+                    motivo: novo_evento
+                    entregaPrevistaAnterior: 2026-10-19T20:28:06.017Z
+                    diferencaHorasVersaoAnterior: 1
+                    acimaDoLimiar: false
+                paginaInfo:
+                  temProxima: true
+                  cursorFinal: ZDRhNTFlZjMtMDg5Ni00ZWJjLWFhODctYTNjNTI4Mjg5ZmVm
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+
+  /v1/pacotes/{codigo}/tentativas:
+    post:
+      tags: [ Previsão e tentativas ]
+      summary: Registra tentativa de entrega frustrada
+      description: |
+        Papel `operador`. Gera o evento `tentativa_frustrada` (com a mesma deduplicação da
+        ingestão), registra a tentativa com número sequencial e recalcula a previsão com
+        motivo `tentativa_frustrada`, usando `reagendadaPara` quando informada.
+      security:
+        - chaveApi: []
+        - sessao: []
+      parameters:
+        - $ref: '#/components/parameters/CodigoRastreio'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TentativaEntrada' }
+            example:
+              unidade: CDD-VHA
+              motivo: destinatario_ausente
+              observacao: Ninguém atendeu
+              tentadaEm: '2026-10-09T14:00:00.000Z'
+              reagendadaPara: '2026-10-10T14:00:00.000Z'
+              origem: app-entregador-77
+      responses:
+        '201':
+          description: Tentativa registrada
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ResultadoIngestao'
+                  - type: object
+                    properties:
+                      tentativa: { $ref: '#/components/schemas/Tentativa' }
+              example:
+                duplicado: false
+                evento:
+                  id: bb1dd677-26a9-483d-ac2e-8ad291647db6
+                  idOrigem: null
+                  tipo: tentativa_frustrada
+                  unidade:
+                    id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                    codigo: CDD-VHA
+                    nome: CDD Vilhena
+                    tipo: distribuicao
+                    municipio: Vilhena
+                    uf: RO
+                  latitude: -12.7406
+                  longitude: -60.1458
+                  ocorridoEm: 2026-10-19T12:20:07.213Z
+                  recebidoEm: 2026-10-19T12:30:07.230Z
+                  foraDeOrdem: false
+                  suspeito: false
+                  aplicado: true
+                  origem: app-entregador-77
+                  recebedor: null
+                  duplicatasRecebidas: 0
+                pacote:
+                  codigoRastreio: WS636512590BR
+                  estadoAnterior: saiu_para_entrega
+                  estado: tentativa_frustrada
+                  unidadeAtual:
+                    id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                    codigo: CDD-VHA
+                    nome: CDD Vilhena
+                    tipo: distribuicao
+                    municipio: Vilhena
+                    uf: RO
+                  previsaoVigente:
+                    id: 8040384f-fb02-43ef-9440-d9557afc3952
+                    entregaPrevista: 2026-10-20T12:30:07.215Z
+                    calculadaEm: 2026-10-19T12:30:07.230Z
+                    motivo: tentativa_frustrada
+                    entregaPrevistaAnterior: 2026-10-19T11:28:06.017Z
+                    diferencaHorasVersaoAnterior: 25.03
+                    acimaDoLimiar: true
+                tentativa:
+                  id: 39ea5d46-074f-45fd-8327-99e873a31c94
+                  sequencial: 1
+                  motivo: destinatario_ausente
+                  observacao: Ninguém atendeu
+                  tentadaEm: 2026-10-19T12:20:07.213Z
+                  reagendadaPara: 2026-10-20T12:30:07.215Z
+                  eventoId: bb1dd677-26a9-483d-ac2e-8ad291647db6
+        '200': { description: Duplicata reconhecida (mesmo idOrigem ou mesma chave natural), content: { application/json: { schema: { $ref: "#/components/schemas/ResultadoIngestao" }, example: { duplicado: true, evento: { id: bb1dd677-26a9-483d-ac2e-8ad291647db6, idOrigem: null, tipo: tentativa_frustrada, unidade: { id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c, codigo: CDD-VHA, nome: CDD Vilhena, tipo: distribuicao, municipio: Vilhena, uf: RO }, latitude: -12.7406, longitude: -60.1458, ocorridoEm: 2026-10-19T12:20:07.213Z, recebidoEm: 2026-10-19T12:30:07.230Z, foraDeOrdem: false, suspeito: false, aplicado: true, origem: app-entregador-77, recebedor: null, duplicatasRecebidas: 1 }, pacote: { codigoRastreio: WS636512590BR, estado: tentativa_frustrada, unidadeAtual: { id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c, codigo: CDD-VHA, nome: CDD Vilhena, tipo: distribuicao, municipio: Vilhena, uf: RO } }, tentativa: { id: 39ea5d46-074f-45fd-8327-99e873a31c94, sequencial: 1, motivo: destinatario_ausente, observacao: Ninguém atendeu, tentadaEm: 2026-10-19T12:20:07.213Z, reagendadaPara: 2026-10-20T12:30:07.215Z, eventoId: bb1dd677-26a9-483d-ac2e-8ad291647db6 } } } } }
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+        '409': { $ref: '#/components/responses/TransicaoInvalida' }
+        '422': { $ref: '#/components/responses/EntradaInvalida' }
+
+  /v1/pacotes/{codigo}/destino:
+    patch:
+      tags: [ Pacotes ]
+      summary: Redireciona o pacote para novo endereço
+      description: |
+        Papel `remetente`. Invalida a rota planejada: a nova rota é buscada para o novo
+        destino (ou fica nula, e a previsão passa a usar o prazo contratado). Recalcula a
+        previsão com motivo `redirecionamento`. Indisponível a partir de `saiu_para_entrega`.
+      security:
+        - chaveApi: []
+        - sessao: []
+      parameters:
+        - $ref: '#/components/parameters/CodigoRastreio'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ endereco ]
+              properties:
+                destinatario: { $ref: '#/components/schemas/Destinatario' }
+                endereco: { $ref: '#/components/schemas/Endereco' }
+                motivo: { type: string }
+            example:
+              endereco: { logradouro: Av. Brasil, numero: '820', bairro: Centro, municipio: Ji-Paraná, uf: RO, cep: '76900000' }
+              motivo: Cliente mudou de endereço
+      responses:
+        '200':
+          description: Pacote redirecionado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Pacote' }
+              example:
+                id: 7db16890-46f2-4882-8215-ac427daba48e
+                codigoRastreio: WS895795521BR
+                estado: em_transito
+                servico: padrao
+                remetente:
+                  id: 6869bcce-d44a-4c82-8698-de9c8c6d5759
+                  razaoSocial: Loja Exemplo LTDA
+                destinatario:
+                  nome: Destinatário 4
+                  documento: null
+                  endereco:
+                    logradouro: Av. Brasil
+                    numero: "820"
+                    complemento: null
+                    bairro: Centro
+                    municipio: Ji-Paraná
+                    uf: RO
+                    cep: "76900000"
+                pesoGramas: 648
+                dimensoes:
+                  alturaCm: 10
+                  larguraCm: 20
+                  comprimentoCm: 30
+                valorDeclarado: 104
+                unidadeOrigem:
+                  id: 7189535c-85d3-4677-aa5b-34fc50b1ebfb
+                  codigo: COL-CGB
+                  nome: Agência de Coleta Cuiabá
+                  tipo: coleta
+                  municipio: Cuiabá
+                  uf: MT
+                unidadeDestino:
+                  id: d399e789-f503-462b-8b86-fdf2bfb3ff6c
+                  codigo: CDD-JPR
+                  nome: CDD Ji-Paraná
+                  tipo: distribuicao
+                  municipio: Ji-Paraná
+                  uf: RO
+                unidadeAtual:
+                  id: f5cd928e-ec88-4665-bcdc-c47d9768c402
+                  codigo: CTE-CGB
+                  nome: Centro de Triagem Cuiabá
+                  tipo: triagem
+                  municipio: Cuiabá
+                  uf: MT
+                rotaId: b91079b5-109c-45dc-a52a-60e3998f480d
+                despachadoEm: 2026-10-19T00:28:06.017Z
+                prazoEntregaEm: 2026-10-24T00:28:06.017Z
+                entregueEm: null
+                ultimoEventoEm: 2026-10-19T07:58:06.017Z
+                canceladoEm: null
+                redirecionadoEm: 2026-10-19T12:30:07.533Z
+                previsaoVigente:
+                  id: 9715d5de-f002-4e88-ac66-8881d04163bc
+                  entregaPrevista: 2026-10-20T10:58:06.017Z
+                  calculadaEm: 2026-10-19T12:30:07.562Z
+                  motivo: redirecionamento
+                  entregaPrevistaAnterior: 2026-10-20T06:58:06.017Z
+                  diferencaHorasVersaoAnterior: 4
+                  acimaDoLimiar: true
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '403': { $ref: '#/components/responses/Proibido' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+        '409': { $ref: '#/components/responses/TransicaoInvalida' }
+        '422': { $ref: '#/components/responses/EntradaInvalida' }
+
+  /v1/pacotes/{codigo}/ocorrencias:
+    get:
+      tags: [ Ocorrências ]
+      summary: Anomalias detectadas pelo serviço para o pacote
+      description: |
+        Abertas automaticamente: `parado` e `extravio_suspeito` (varredura periódica de
+        ausência de sinal), `atraso_relevante` (prazo vencido ou previsão além do prazo),
+        `rota_divergente` (evento em unidade fora da rota) e `evento_inconsistente`
+        (chegada suspeita ou transição impossível fora de ordem).
+      security:
+        - chaveApi: []
+        - sessao: []
+      parameters:
+        - $ref: '#/components/parameters/CodigoRastreio'
+        - { name: aberta, in: query, schema: { type: string, enum: [ 'true', 'false' ] } }
+        - { name: tipo, in: query, schema: { $ref: '#/components/schemas/TipoOcorrencia' } }
+        - $ref: '#/components/parameters/Limite'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Página de ocorrências
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ codigoRastreio, dados, paginaInfo ]
+                properties:
+                  codigoRastreio: { type: string }
+                  dados: { type: array, items: { $ref: '#/components/schemas/Ocorrencia' } }
+                  paginaInfo: { $ref: '#/components/schemas/PaginaInfo' }
+              example:
+                codigoRastreio: WS584623607BR
+                dados:
+                  - id: c7c23cb6-14bb-422d-aa84-9250d887099f
+                    tipo: atraso_relevante
+                    descricao: Prazo contratado (2026-10-19T07:28:06.017Z) vencido sem entrega
+                    aberta: true
+                    estadoPacote: em_unidade
+                    abertaEm: 2026-10-19T12:28:23.857Z
+                    promovidaEm: null
+                    encerradaEm: null
+                    horasSemSinal: null
+                    justificativaEncerramento: null
+                    eventoId: null
+                  - id: c63b96c4-d9f8-420b-b0dd-5d99144d9647
+                    tipo: extravio_suspeito
+                    descricao: 'Sem sinal há 119h em "em_unidade" (limite de extravio: 72h)'
+                    aberta: true
+                    estadoPacote: em_unidade
+                    abertaEm: 2026-10-19T12:28:23.857Z
+                    promovidaEm: null
+                    encerradaEm: null
+                    horasSemSinal: 119
+                    justificativaEncerramento: null
+                    eventoId: null
+                paginaInfo:
+                  temProxima: false
+                  cursorFinal: YzYzYjk2YzQtZDlmOC00MjBiLWIwZGQtNWQ5OTE0NGQ5NjQ3
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+
+  /v1/rotas/{id}:
+    get:
+      tags: [ Rotas ]
+      summary: Rota planejada com comparação planejado × realizado
+      description: O realizado vem dos agregados por trecho consolidados pelo worker (`agregado_trecho`).
+      security:
+        - chaveApi: []
+        - sessao: []
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Rota
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rota' }
+              example:
+                id: 1375d4c9-f2d7-47dd-b7bb-75812e9cf3f5
+                codigo: R-CGB-VHA
+                origem:
+                  id: 7189535c-85d3-4677-aa5b-34fc50b1ebfb
+                  codigo: COL-CGB
+                  nome: Agência de Coleta Cuiabá
+                  tipo: coleta
+                  municipio: Cuiabá
+                  uf: MT
+                destino:
+                  id: a9eeaf7e-7c03-46ff-9ea9-c956f171995c
+                  codigo: CDD-VHA
+                  nome: CDD Vilhena
+                  tipo: distribuicao
+                  municipio: Vilhena
+                  uf: RO
+                trechos:
+                  - id: 9bdcb121-00d5-46a0-aa4f-8704fc9a4ea7
+                    ordem: 1
+                    origem:
+                      id: 7189535c-85d3-4677-aa5b-34fc50b1ebfb
+                      codigo: COL-CGB
+                      nome: Agência de Coleta Cuiabá
+                      tipo: coleta
+                      municipio: Cuiabá
+                      uf: MT
+                    destino:
+                      id: f5cd928e-ec88-4665-bcdc-c47d9768c402
+                      codigo: CTE-CGB
+                      nome: Centro de Triagem Cuiabá
+                      tipo: triagem
+                      municipio: Cuiabá
+                      uf: MT
+                    planejadoHoras: 3
+                    realizado:
+                      tempoMedioHoras: 3.09
+                      desvioPadraoHoras: 0.15
+                      percentualNoPrazo: 80
+                      pacotesAnalisados: 20
+                      periodo:
+                        de: 2026-10-11
+                        ate: 2026-10-19
+                    diferencaHoras: 0.09
+                  - id: 8beae242-9efc-4cef-99ed-5c4d82509466
+                    ordem: 2
+                    origem:
+                      id: f5cd928e-ec88-4665-bcdc-c47d9768c402
+                      codigo: CTE-CGB
+                      nome: Centro de Triagem Cuiabá
+                      tipo: triagem
+                      municipio: Cuiabá
+                      uf: MT
+                    destino:
+                      id: b41fdb71-7088-496d-bc6f-0e82447a854f
+                      codigo: CTE-PLA
+                      nome: Centro de Triagem Pontes e Lacerda
+                      tipo: triagem
+                      municipio: Pontes e Lacerda
+                      uf: MT
+                    planejadoHoras: 8
+                    realizado:
+                      tempoMedioHoras: 8.34
+                      desvioPadraoHoras: 0.31
+                      percentualNoPrazo: 71.43
+                      pacotesAnalisados: 14
+                      periodo:
+                        de: 2026-10-11
+                        ate: 2026-10-18
+                    diferencaHoras: 0.34
+                totais:
+                  planejadoHoras: 18
+                  realizadoHoras: 18.75
+                  trechosComDados: 3
+        '401': { $ref: '#/components/responses/NaoAutenticado' }
+        '404': { $ref: '#/components/responses/NaoEncontrado' }
+
+components:
+  securitySchemes:
+    chaveApi:
+      type: http
+      scheme: bearer
+      description: 'Plano de consumo. Chave criada em POST /v1/chaves: `Authorization: Bearer ws10_xxxxxxxx_...`'
+    sessao:
+      type: apiKey
+      in: cookie
+      name: better-auth.session_token
+      description: Plano de gestão. Cookie emitido por /api/auth/sign-in/email.
+
+  parameters:
+    CodigoRastreio:
+      name: codigo
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[A-Z]{2}\d{9}[A-Z]{2}$' }
+      example: WS629271200BR
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Limite:
+      name: limite
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Valor de `paginaInfo.cursorFinal` da página anterior (opaco)
+      schema: { type: string }
+
+  responses:
+    NaoAutenticado:
+      description: Sem sessão ou chave válida
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Erro' }
+          example: { erro: nao_autenticado, mensagem: Autenticação necessária }
+    Proibido:
+      description: Papel ou escopo insuficiente, ou plano de autenticação não aceito na rota
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Erro' }
+          example: { erro: proibido, mensagem: 'Operação permitida apenas para o papel: operador' }
+    NaoEncontrado:
+      description: Inexistente ou de outro remetente (nunca 403, para não revelar a existência)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Erro' }
+          example: { erro: nao_encontrado, mensagem: Pacote WS000000000BR não encontrado }
+    TransicaoInvalida:
+      description: Transição de estado inválida
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Erro' }
+    EntradaInvalida:
+      description: Entrada inválida (validação Zod)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Erro' }
+          example:
+            erro: entrada_invalida
+            mensagem: Entrada inválida
+            detalhes: { formErrors: [], fieldErrors: { ocorridoEm: [ 'use ISO 8601 com fuso, ex.: 2026-09-15T14:32:07.412Z' ] } }
+
+  schemas:
+    Erro:
+      type: object
+      required: [ erro, mensagem ]
+      properties:
+        erro: { type: string, description: Código estável do erro }
+        mensagem: { type: string }
+        detalhes: { type: object }
+
+    PaginaInfo:
+      type: object
+      required: [ temProxima, cursorFinal ]
+      properties:
+        temProxima: { type: boolean }
+        cursorFinal: { type: [ string, 'null' ] }
+
+    EstadoPacote:
+      type: string
+      enum: [ criado, coletado, em_transito, em_unidade, saiu_para_entrega, entregue, tentativa_frustrada, devolvido, extraviado, cancelado ]
+    TipoEvento:
+      type: string
+      enum: [ coletado, saiu_da_unidade, chegou_em_unidade, saiu_para_entrega, entregue, tentativa_frustrada, devolvido_ao_remetente, extraviado ]
+      description: |
+        Estado resultante: coletado→coletado, saiu_da_unidade→em_transito,
+        chegou_em_unidade→em_unidade, saiu_para_entrega→saiu_para_entrega,
+        entregue→entregue, tentativa_frustrada→tentativa_frustrada,
+        devolvido_ao_remetente→devolvido, extraviado→extraviado.
+    TipoOcorrencia:
+      type: string
+      enum: [ parado, atraso_relevante, extravio_suspeito, rota_divergente, evento_inconsistente ]
+    MotivoRecalculo:
+      type: string
+      enum: [ despacho, novo_evento, atraso_trecho, tentativa_frustrada, redirecionamento, ocorrencia_aberta ]
+    EscopoChave:
+      type: string
+      enum: [ leitura, leitura_escrita ]
+      default: leitura_escrita
+    Servico:
+      type: string
+      enum: [ padrao, expresso ]
+
+    Unidade:
+      type: object
+      required: [ id, codigo, nome, tipo, municipio, uf ]
+      properties:
+        id: { type: string, format: uuid }
+        codigo: { type: string, example: CDD-VHA }
+        nome: { type: string }
+        tipo: { type: string, enum: [ coleta, triagem, distribuicao ] }
+        municipio: { type: string }
+        uf: { type: string }
+
+    Endereco:
+      type: object
+      required: [ logradouro, numero, bairro, municipio, uf, cep ]
+      properties:
+        logradouro: { type: string }
+        numero: { type: string }
+        complemento: { type: [ string, 'null' ] }
+        bairro: { type: string }
+        municipio: { type: string }
+        uf: { type: string, pattern: '^[A-Z]{2}$' }
+        cep: { type: string, pattern: '^\d{8}$' }
+
+    Destinatario:
+      type: object
+      required: [ nome ]
+      properties:
+        nome: { type: string }
+        documento: { type: string, pattern: '^(\d{11}|\d{14})$' }
+
+    RemetenteEntrada:
+      type: object
+      required: [ razaoSocial, documento ]
+      properties:
+        razaoSocial: { type: string }
+        documento: { type: string, pattern: '^(\d{11}|\d{14})$', description: CPF ou CNPJ, só dígitos }
+        limiarNotificacaoHoras: { type: number, default: 6, description: Variação mínima de previsão que merece notificação }
+        prazosPorServico:
+          type: object
+          description: Prazo acordado em horas, por serviço
+          properties:
+            padrao: { type: number, default: 120 }
+            expresso: { type: number, default: 48 }
+
+    Remetente:
+      allOf:
+        - $ref: '#/components/schemas/RemetenteEntrada'
+        - type: object
+          required: [ id, criadoEm ]
+          properties:
+            id: { type: string, format: uuid }
+            criadoEm: { type: string, format: date-time }
+
+    ChaveApi:
+      type: object
+      required: [ id, nome, prefixo, escopo, ativa, criadaEm ]
+      properties:
+        id: { type: string, format: uuid }
+        nome: { type: string }
+        prefixo: { type: string, example: ws10_af4be89c }
+        escopo: { $ref: '#/components/schemas/EscopoChave' }
+        ativa: { type: boolean }
+        ultimoUsoEm: { type: [ string, 'null' ], format: date-time }
+        criadaEm: { type: string, format: date-time }
+        revogadaEm: { type: [ string, 'null' ], format: date-time }
+        revogadaPorId: { type: [ string, 'null' ], format: uuid }
+
+    PacoteEntrada:
+      type: object
+      required: [ unidadeOrigem, servico, destinatario, endereco, pesoGramas, dimensoes ]
+      properties:
+        unidadeOrigem: { type: string, description: Código da unidade de coleta, example: COL-CGB }
+        servico: { $ref: '#/components/schemas/Servico' }
+        destinatario: { $ref: '#/components/schemas/Destinatario' }
+        endereco: { $ref: '#/components/schemas/Endereco' }
+        pesoGramas: { type: integer, minimum: 1 }
+        dimensoes:
+          type: object
+          required: [ alturaCm, larguraCm, comprimentoCm ]
+          properties:
+            alturaCm: { type: number }
+            larguraCm: { type: number }
+            comprimentoCm: { type: number }
+        valorDeclarado: { type: number, minimum: 0 }
+
+    PacoteResumo:
+      type: object
+      required: [ id, codigoRastreio, estado, servico, destino, despachadoEm ]
+      properties:
+        id: { type: string, format: uuid }
+        codigoRastreio: { type: string }
+        estado: { $ref: '#/components/schemas/EstadoPacote' }
+        servico: { $ref: '#/components/schemas/Servico' }
+        destino:
+          type: object
+          properties: { municipio: { type: string }, uf: { type: string } }
+        unidadeAtual: { oneOf: [ { $ref: '#/components/schemas/Unidade' }, { type: 'null' } ] }
+        despachadoEm: { type: string, format: date-time }
+        ultimoEventoEm: { type: [ string, 'null' ], format: date-time }
+        entregueEm: { type: [ string, 'null' ], format: date-time }
+
+    Pacote:
+      type: object
+      required: [ id, codigoRastreio, estado, servico, destinatario, despachadoEm, prazoEntregaEm ]
+      properties:
+        id: { type: string, format: uuid }
+        codigoRastreio: { type: string, example: WS629271200BR }
+        estado: { $ref: '#/components/schemas/EstadoPacote' }
+        servico: { $ref: '#/components/schemas/Servico' }
+        remetente:
+          type: object
+          properties: { id: { type: string, format: uuid }, razaoSocial: { type: string } }
+        destinatario:
+          type: object
+          properties:
+            nome: { type: string }
+            documento: { type: [ string, 'null' ] }
+            endereco: { $ref: '#/components/schemas/Endereco' }
+        pesoGramas: { type: integer }
+        dimensoes:
+          type: object
+          properties: { alturaCm: { type: number }, larguraCm: { type: number }, comprimentoCm: { type: number } }
+        valorDeclarado: { type: [ number, 'null' ] }
+        unidadeOrigem: { $ref: '#/components/schemas/Unidade' }
+        unidadeDestino: { oneOf: [ { $ref: '#/components/schemas/Unidade' }, { type: 'null' } ] }
+        unidadeAtual: { oneOf: [ { $ref: '#/components/schemas/Unidade' }, { type: 'null' } ] }
+        rotaId: { type: [ string, 'null' ], format: uuid }
+        despachadoEm: { type: string, format: date-time }
+        prazoEntregaEm: { type: string, format: date-time, description: despachadoEm + prazo acordado do serviço }
+        entregueEm: { type: [ string, 'null' ], format: date-time }
+        ultimoEventoEm: { type: [ string, 'null' ], format: date-time, description: ocorridoEm do evento mais recente }
+        canceladoEm: { type: [ string, 'null' ], format: date-time }
+        redirecionadoEm: { type: [ string, 'null' ], format: date-time }
+        ultimoEvento: { oneOf: [ { $ref: '#/components/schemas/Evento' }, { type: 'null' } ] }
+        previsaoVigente: { oneOf: [ { $ref: '#/components/schemas/Previsao' }, { type: 'null' } ] }
+        ocorrenciasAbertas: { type: array, items: { $ref: '#/components/schemas/Ocorrencia' } }
+
+    EventoEntrada:
+      type: object
+      additionalProperties: false
+      required: [ tipo, unidade, ocorridoEm, origem ]
+      description: '`recebidoEm` não é aceito na entrada: é sempre carimbado pelo servidor.'
+      properties:
+        idOrigem:
+          type: string
+          description: Identificador estável do evento na origem. Reenviar o mesmo valor não cria segundo registro.
+        tipo: { $ref: '#/components/schemas/TipoEvento' }
+        unidade: { type: string, description: Código da unidade onde o fato ocorreu, example: CTE-PLA }
+        ocorridoEm:
+          type: string
+          format: date-time
+          description: Instante do fato, informado pela origem, com fuso. No máximo TOLERANCIA_RELOGIO_SEGUNDOS no futuro.
+        origem: { type: string, description: Dispositivo ou sistema emissor, example: esteira-cte-pla }
+        latitude: { type: number, minimum: -90, maximum: 90 }
+        longitude: { type: number, minimum: -180, maximum: 180 }
+        recebedor: { type: string, description: Quem recebeu (eventos de entrega) }
+
+    EventoLoteEntrada:
+      allOf:
+        - $ref: '#/components/schemas/EventoEntrada'
+        - type: object
+          required: [ codigoRastreio ]
+          properties:
+            codigoRastreio: { type: string }
+
+    Evento:
+      type: object
+      required: [ id, tipo, unidade, ocorridoEm, recebidoEm, foraDeOrdem, suspeito, aplicado, origem, duplicatasRecebidas ]
+      properties:
+        id: { type: string, format: uuid }
+        idOrigem: { type: [ string, 'null' ] }
+        tipo: { $ref: '#/components/schemas/TipoEvento' }
+        unidade: { $ref: '#/components/schemas/Unidade' }
+        latitude: { type: [ number, 'null' ] }
+        longitude: { type: [ number, 'null' ] }
+        ocorridoEm: { type: string, format: date-time, description: Instante do fato (origem). Ordena a linha do tempo. }
+        recebidoEm: { type: string, format: date-time, description: Instante de recebimento (servidor). Auditoria. }
+        foraDeOrdem: { type: boolean, description: Chegou depois de um evento com ocorridoEm posterior }
+        suspeito: { type: boolean, description: Chegou mais de LIMITE_ATRASO_CHEGADA_HORAS depois de ocorrer }
+        aplicado: { type: boolean, description: false se a transição era impossível na posição da linha do tempo }
+        origem: { type: string }
+        recebedor: { type: [ string, 'null' ] }
+        duplicatasRecebidas: { type: integer, description: Quantas vezes o mesmo evento foi reenviado e reconhecido como duplicata }
+
+    ResultadoIngestao:
+      type: object
+      required: [ duplicado, evento, pacote ]
+      properties:
+        duplicado: { type: boolean }
+        evento: { $ref: '#/components/schemas/Evento' }
+        pacote:
+          type: object
+          required: [ codigoRastreio, estado ]
+          properties:
+            codigoRastreio: { type: string }
+            estadoAnterior: { $ref: '#/components/schemas/EstadoPacote' }
+            estado: { $ref: '#/components/schemas/EstadoPacote' }
+            unidadeAtual: { oneOf: [ { $ref: '#/components/schemas/Unidade' }, { type: 'null' } ] }
+            previsaoVigente: { oneOf: [ { $ref: '#/components/schemas/Previsao' }, { type: 'null' } ] }
+
+    RelatorioLote:
+      type: object
+      required: [ recebidoEm, total, aceitos, duplicados, rejeitados, resultados ]
+      properties:
+        recebidoEm: { type: string, format: date-time }
+        total: { type: integer }
+        aceitos: { type: integer }
+        duplicados: { type: integer }
+        rejeitados: { type: integer }
+        resultados:
+          type: array
+          items:
+            type: object
+            required: [ indice, status ]
+            properties:
+              indice: { type: integer }
+              status: { type: string, enum: [ aceito, duplicado, rejeitado ] }
+              codigoRastreio: { type: string }
+              duplicado: { type: boolean }
+              evento: { $ref: '#/components/schemas/Evento' }
+              pacote: { type: object }
+              motivo:
+                type: object
+                properties: { erro: { type: string }, mensagem: { type: string } }
+
+    Previsao:
+      type: object
+      required: [ id, entregaPrevista, calculadaEm, motivo, acimaDoLimiar ]
+      properties:
+        id: { type: string, format: uuid }
+        entregaPrevista: { type: string, format: date-time }
+        calculadaEm: { type: string, format: date-time }
+        motivo: { $ref: '#/components/schemas/MotivoRecalculo' }
+        entregaPrevistaAnterior: { type: [ string, 'null' ], format: date-time }
+        diferencaHorasVersaoAnterior: { type: [ number, 'null' ] }
+        acimaDoLimiar: { type: boolean }
+
+    TentativaEntrada:
+      type: object
+      required: [ unidade, motivo, tentadaEm ]
+      properties:
+        unidade: { type: string }
+        motivo: { type: string, enum: [ destinatario_ausente, endereco_nao_localizado, recusado, area_de_risco, outro ] }
+        observacao: { type: string }
+        tentadaEm: { type: string, format: date-time }
+        reagendadaPara: { type: string, format: date-time }
+        idOrigem: { type: string }
+        origem: { type: string, default: 'api:tentativas' }
+        latitude: { type: number }
+        longitude: { type: number }
+
+    Tentativa:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        sequencial: { type: integer }
+        motivo: { type: string }
+        observacao: { type: [ string, 'null' ] }
+        tentadaEm: { type: string, format: date-time }
+        reagendadaPara: { type: [ string, 'null' ], format: date-time }
+        eventoId: { type: [ string, 'null' ], format: uuid }
+
+    Ocorrencia:
+      type: object
+      required: [ id, tipo, descricao, aberta, estadoPacote, abertaEm ]
+      properties:
+        id: { type: string, format: uuid }
+        tipo: { $ref: '#/components/schemas/TipoOcorrencia' }
+        descricao: { type: string }
+        aberta: { type: boolean }
+        estadoPacote: { $ref: '#/components/schemas/EstadoPacote' }
+        abertaEm: { type: string, format: date-time }
+        promovidaEm: { type: [ string, 'null' ], format: date-time, description: Quando "parado" virou "extravio_suspeito" }
+        encerradaEm: { type: [ string, 'null' ], format: date-time }
+        horasSemSinal: { type: [ number, 'null' ] }
+        justificativaEncerramento: { type: [ string, 'null' ] }
+        eventoId: { type: [ string, 'null' ], format: uuid }
+
+    RastreioPublico:
+      type: object
+      required: [ codigoRastreio, estado, destino, eventos ]
+      properties:
+        codigoRastreio: { type: string }
+        estado: { $ref: '#/components/schemas/EstadoPacote' }
+        servico: { $ref: '#/components/schemas/Servico' }
+        destino:
+          type: object
+          properties: { municipio: { type: string }, uf: { type: string } }
+        localAtual:
+          type: [ object, 'null' ]
+          properties: { nome: { type: string }, municipio: { type: string }, uf: { type: string } }
+        despachadoEm: { type: string, format: date-time }
+        entregueEm: { type: [ string, 'null' ], format: date-time }
+        entregaPrevista: { type: [ string, 'null' ], format: date-time }
+        eventos:
+          type: array
+          items:
+            type: object
+            properties:
+              tipo: { $ref: '#/components/schemas/TipoEvento' }
+              local: { type: object }
+              ocorridoEm: { type: string, format: date-time }
+
+    Rota:
+      type: object
+      required: [ id, codigo, origem, destino, trechos, totais ]
+      properties:
+        id: { type: string, format: uuid }
+        codigo: { type: string }
+        origem: { $ref: '#/components/schemas/Unidade' }
+        destino: { $ref: '#/components/schemas/Unidade' }
+        trechos:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              ordem: { type: integer }
+              origem: { $ref: '#/components/schemas/Unidade' }
+              destino: { $ref: '#/components/schemas/Unidade' }
+              planejadoHoras: { type: number }
+              realizado:
+                type: [ object, 'null' ]
+                properties:
+                  tempoMedioHoras: { type: number }
+                  desvioPadraoHoras: { type: number }
+                  percentualNoPrazo: { type: number }
+                  pacotesAnalisados: { type: integer }
+                  periodo: { type: object, properties: { de: { type: string, format: date }, ate: { type: string, format: date } } }
+              diferencaHoras: { type: [ number, 'null' ], description: realizado − planejado }
+        totais:
+          type: object
+          properties:
+            planejadoHoras: { type: number }
+            realizadoHoras: { type: [ number, 'null' ] }
+            trechosComDados: { type: integer }

@@ -1,0 +1,31 @@
+{
+  "name": "ms-c-websocket",
+  "version": "1.0.0",
+  "description": "WS-10 · MS-C — WebSocket",
+  "type": "module",
+  "main": "server.js",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "node --watch server.js",
+    "start": "node server.js",
+    "db:deploy": "prisma migrate deploy",
+    "db:generate": "prisma generate",
+    "seed": "node prisma/seed.js",
+    "simular": "node scripts/simulador.js",
+    "cliente": "node scripts/cliente.js",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "^7.10.0",
+    "@prisma/client": "^7.10.0",
+    "better-auth": "1.7.2",
+    "dotenv": "^17.4.2",
+    "pg": "^8.23.1",
+    "prisma": "^7.10.0",
+    "ws": "^8.18.0",
+    "zod": "^4.4.3"
+  }
+}

@@ -1,0 +1,479 @@
+// Schema do MS-A (WS-10). Os três microserviços compartilham este banco.
+//
+// Convenções:
+// - Toda PK/FK é UUID (RFP seção 9): identificador previsível permitiria
+//   descobrir recursos alheios incrementando a URL.
+// - Todo instante é timestamptz(3): gravado em UTC com fuso explícito (RFP 8.5).
+// - Enums em minúsculas para que o valor do banco seja o mesmo exposto na API.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums do domínio
+// ---------------------------------------------------------------------------
+
+enum Papel {
+  remetente
+  operador
+}
+
+enum EstadoPacote {
+  criado
+  coletado
+  em_transito
+  em_unidade
+  saiu_para_entrega
+  entregue
+  tentativa_frustrada
+  devolvido
+  extraviado
+  cancelado
+}
+
+enum TipoEvento {
+  coletado
+  saiu_da_unidade
+  chegou_em_unidade
+  saiu_para_entrega
+  entregue
+  tentativa_frustrada
+  devolvido_ao_remetente
+  extraviado
+}
+
+enum TipoUnidade {
+  coleta
+  triagem
+  distribuicao
+}
+
+enum Servico {
+  padrao
+  expresso
+}
+
+enum MotivoRecalculo {
+  despacho
+  novo_evento
+  atraso_trecho
+  tentativa_frustrada
+  redirecionamento
+  ocorrencia_aberta
+}
+
+enum TipoOcorrencia {
+  parado
+  atraso_relevante
+  extravio_suspeito
+  rota_divergente
+  evento_inconsistente
+}
+
+enum MotivoTentativa {
+  destinatario_ausente
+  endereco_nao_localizado
+  recusado
+  area_de_risco
+  outro
+}
+
+enum EscopoChave {
+  leitura
+  leitura_escrita
+}
+
+// ---------------------------------------------------------------------------
+// Tabelas do BetterAuth (padrão da biblioteca, com ids UUID e o campo role)
+// ---------------------------------------------------------------------------
+
+model User {
+  id            String    @id @default(uuid()) @db.Uuid
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+  role          Papel     @default(remetente)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+  sessions      Session[]
+  accounts      Account[]
+
+  remetente       Remetente?
+  chaves          ChaveApi[] @relation("ChaveDono")
+  chavesRevogadas ChaveApi[] @relation("ChaveRevogadaPor")
+  webhooks        Webhook[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id @default(uuid()) @db.Uuid
+  expiresAt DateTime @db.Timestamptz(3)
+  token     String   @unique
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+  ipAddress String?
+  userAgent String?
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id @default(uuid()) @db.Uuid
+  issuer                String
+  accountId             String
+  providerId            String
+  userId                String    @db.Uuid
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime? @db.Timestamptz(3)
+  refreshTokenExpiresAt DateTime? @db.Timestamptz(3)
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id @default(uuid()) @db.Uuid
+  identifier String
+  value      String
+  expiresAt  DateTime @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+// ---------------------------------------------------------------------------
+// Núcleo do domínio
+// ---------------------------------------------------------------------------
+
+model Remetente {
+  id                     String   @id @default(uuid()) @db.Uuid
+  userId                 String   @unique @db.Uuid
+  user                   User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  razaoSocial            String
+  documento              String   @unique
+  // Diferença mínima (em horas) entre duas previsões para notificar o remetente.
+  limiarNotificacaoHoras Float    @default(6)
+  // Prazo acordado por serviço, em horas: { "padrao": 120, "expresso": 48 }.
+  prazosPorServico       Json
+  criadoEm               DateTime @default(now()) @db.Timestamptz(3)
+  atualizadoEm           DateTime @updatedAt @db.Timestamptz(3)
+
+  pacotes   Pacote[]
+  agregados AgregadoTrecho[]
+
+  @@map("remetente")
+}
+
+model Unidade {
+  id        String      @id @default(uuid()) @db.Uuid
+  codigo    String      @unique
+  nome      String
+  tipo      TipoUnidade
+  municipio String
+  uf        String      @db.Char(2)
+  latitude  Float
+  longitude Float
+
+  rotasOrigem    Rota[]   @relation("RotaOrigem")
+  rotasDestino   Rota[]   @relation("RotaDestino")
+  trechosOrigem  Trecho[] @relation("TrechoOrigem")
+  trechosDestino Trecho[] @relation("TrechoDestino")
+  pacotesOrigem  Pacote[] @relation("PacoteOrigem")
+  pacotesDestino Pacote[] @relation("PacoteDestino")
+  pacotesAtuais  Pacote[] @relation("PacoteAtual")
+  eventos        Evento[]
+
+  @@index([uf, municipio])
+  @@map("unidade")
+}
+
+model Rota {
+  id               String  @id @default(uuid()) @db.Uuid
+  codigo           String  @unique
+  unidadeOrigemId  String  @db.Uuid
+  unidadeOrigem    Unidade @relation("RotaOrigem", fields: [unidadeOrigemId], references: [id])
+  unidadeDestinoId String  @db.Uuid
+  unidadeDestino   Unidade @relation("RotaDestino", fields: [unidadeDestinoId], references: [id])
+
+  trechos   Trecho[]
+  pacotes   Pacote[]
+  agregados AgregadoTrecho[]
+
+  @@unique([unidadeOrigemId, unidadeDestinoId])
+  @@map("rota")
+}
+
+model Trecho {
+  id               String  @id @default(uuid()) @db.Uuid
+  rotaId           String  @db.Uuid
+  rota             Rota    @relation(fields: [rotaId], references: [id], onDelete: Cascade)
+  ordem            Int
+  unidadeOrigemId  String  @db.Uuid
+  unidadeOrigem    Unidade @relation("TrechoOrigem", fields: [unidadeOrigemId], references: [id])
+  unidadeDestinoId String  @db.Uuid
+  unidadeDestino   Unidade @relation("TrechoDestino", fields: [unidadeDestinoId], references: [id])
+  // Tempo médio planejado para percorrer o trecho.
+  tempoMedioHoras  Float
+
+  agregados AgregadoTrecho[]
+
+  @@unique([rotaId, ordem])
+  @@map("trecho")
+}
+
+model Pacote {
+  id                    String       @id @default(uuid()) @db.Uuid
+  codigoRastreio        String       @unique
+  remetenteId           String       @db.Uuid
+  remetente             Remetente    @relation(fields: [remetenteId], references: [id])
+  destinatarioNome      String
+  destinatarioDocumento String?
+  // Endereço de destino
+  logradouro            String
+  numero                String
+  complemento           String?
+  bairro                String
+  municipio             String
+  uf                    String       @db.Char(2)
+  cep                   String       @db.Char(8)
+  pesoGramas            Int
+  alturaCm              Float
+  larguraCm             Float
+  comprimentoCm         Float
+  valorDeclarado        Decimal?     @db.Decimal(12, 2)
+  servico               Servico
+  estado                EstadoPacote @default(criado)
+  unidadeOrigemId       String       @db.Uuid
+  unidadeOrigem         Unidade      @relation("PacoteOrigem", fields: [unidadeOrigemId], references: [id])
+  unidadeDestinoId      String?      @db.Uuid
+  unidadeDestino        Unidade?     @relation("PacoteDestino", fields: [unidadeDestinoId], references: [id])
+  unidadeAtualId        String?      @db.Uuid
+  unidadeAtual          Unidade?     @relation("PacoteAtual", fields: [unidadeAtualId], references: [id])
+  rotaId                String?      @db.Uuid
+  rota                  Rota?        @relation(fields: [rotaId], references: [id])
+  despachadoEm          DateTime     @default(now()) @db.Timestamptz(3)
+  // Prazo contratado = despachadoEm + prazo acordado do serviço.
+  prazoEntregaEm        DateTime     @db.Timestamptz(3)
+  entregueEm            DateTime?    @db.Timestamptz(3)
+  // ocorridoEm do evento mais recente da linha do tempo.
+  ultimoEventoEm        DateTime?    @db.Timestamptz(3)
+  canceladoEm           DateTime?    @db.Timestamptz(3)
+  redirecionadoEm       DateTime?    @db.Timestamptz(3)
+  atualizadoEm          DateTime     @updatedAt @db.Timestamptz(3)
+
+  eventos     Evento[]
+  previsoes   Previsao[]
+  tentativas  Tentativa[]
+  ocorrencias Ocorrencia[]
+
+  @@index([remetenteId, despachadoEm(sort: Desc), id])
+  @@index([estado, servico, ultimoEventoEm])
+  @@map("pacote")
+}
+
+model Evento {
+  id                  String     @id @default(uuid()) @db.Uuid
+  pacoteId            String     @db.Uuid
+  pacote              Pacote     @relation(fields: [pacoteId], references: [id], onDelete: Cascade)
+  // Identificador estável enviado pela origem; o mesmo id reenviado é duplicata.
+  idOrigem            String?    @unique
+  tipo                TipoEvento
+  unidadeId           String     @db.Uuid
+  unidade             Unidade    @relation(fields: [unidadeId], references: [id])
+  latitude            Float?
+  longitude           Float?
+  // Instante do fato, informado pela origem.
+  ocorridoEm          DateTime   @db.Timestamptz(3)
+  // Instante em que o servidor recebeu. Sempre carimbado pelo servidor.
+  recebidoEm          DateTime   @default(now()) @db.Timestamptz(3)
+  // Chegou depois de um evento com ocorridoEm posterior.
+  foraDeOrdem         Boolean    @default(false)
+  // Chegou com atraso acima do limite configurado (recebidoEm - ocorridoEm).
+  suspeito            Boolean    @default(false)
+  // Evento ignorado no cálculo do estado por representar transição impossível.
+  aplicado            Boolean    @default(true)
+  origem              String
+  recebedor           String?
+  duplicatasRecebidas Int        @default(0)
+
+  tentativa   Tentativa?
+  ocorrencias Ocorrencia[]
+
+  // Chave natural: garante a deduplicação no banco quando a origem não manda idOrigem.
+  @@unique([pacoteId, tipo, unidadeId, ocorridoEm])
+  @@index([pacoteId, ocorridoEm, recebidoEm, id])
+  @@map("evento")
+}
+
+// ---------------------------------------------------------------------------
+// Previsão, tentativas, ocorrências e agregados
+// ---------------------------------------------------------------------------
+
+model Previsao {
+  id                           String          @id @default(uuid()) @db.Uuid
+  pacoteId                     String          @db.Uuid
+  pacote                       Pacote          @relation(fields: [pacoteId], references: [id], onDelete: Cascade)
+  entregaPrevista              DateTime        @db.Timestamptz(3)
+  calculadaEm                  DateTime        @default(now()) @db.Timestamptz(3)
+  motivo                       MotivoRecalculo
+  entregaPrevistaAnterior      DateTime?       @db.Timestamptz(3)
+  diferencaHorasVersaoAnterior Float?
+  // Diferença acima do limiar do remetente: candidata a pacote.previsao_alterada.
+  acimaDoLimiar                Boolean         @default(false)
+
+  @@index([pacoteId, calculadaEm])
+  @@map("previsao")
+}
+
+model Tentativa {
+  id             String          @id @default(uuid()) @db.Uuid
+  pacoteId       String          @db.Uuid
+  pacote         Pacote          @relation(fields: [pacoteId], references: [id], onDelete: Cascade)
+  sequencial     Int
+  motivo         MotivoTentativa
+  observacao     String?
+  tentadaEm      DateTime        @db.Timestamptz(3)
+  reagendadaPara DateTime?       @db.Timestamptz(3)
+  eventoId       String?         @unique @db.Uuid
+  evento         Evento?         @relation(fields: [eventoId], references: [id], onDelete: SetNull)
+
+  @@unique([pacoteId, sequencial])
+  @@map("tentativa")
+}
+
+model Ocorrencia {
+  id                        String         @id @default(uuid()) @db.Uuid
+  pacoteId                  String         @db.Uuid
+  pacote                    Pacote         @relation(fields: [pacoteId], references: [id], onDelete: Cascade)
+  tipo                      TipoOcorrencia
+  descricao                 String
+  // Preenchida só enquanto a ocorrência está aberta ("<pacoteId>:<grupo>").
+  // Como é única e NULL não conflita, o banco impede duas abertas do mesmo grupo.
+  chaveAberta               String?        @unique
+  estadoPacote              EstadoPacote
+  abertaEm                  DateTime       @default(now()) @db.Timestamptz(3)
+  promovidaEm               DateTime?      @db.Timestamptz(3)
+  encerradaEm               DateTime?      @db.Timestamptz(3)
+  horasSemSinal             Float?
+  justificativaEncerramento String?
+  eventoId                  String?        @db.Uuid
+  evento                    Evento?        @relation(fields: [eventoId], references: [id], onDelete: SetNull)
+
+  @@index([pacoteId, abertaEm])
+  @@index([tipo, encerradaEm])
+  @@map("ocorrencia")
+}
+
+// Configuração das janelas de ausência de sinal, por serviço e estado.
+model JanelaSinal {
+  id            String       @id @default(uuid()) @db.Uuid
+  servico       Servico
+  estado        EstadoPacote
+  horasParado   Float
+  horasExtravio Float
+
+  @@unique([servico, estado])
+  @@map("janela_sinal")
+}
+
+model AgregadoTrecho {
+  id                String    @id @default(uuid()) @db.Uuid
+  rotaId            String    @db.Uuid
+  rota              Rota      @relation(fields: [rotaId], references: [id], onDelete: Cascade)
+  trechoId          String    @db.Uuid
+  trecho            Trecho    @relation(fields: [trechoId], references: [id], onDelete: Cascade)
+  remetenteId       String    @db.Uuid
+  remetente         Remetente @relation(fields: [remetenteId], references: [id], onDelete: Cascade)
+  // Um agregado por trecho, dia (UTC) e remetente (RFP 8.5).
+  periodo           DateTime  @db.Date
+  pacotesAnalisados Int
+  tempoMedioHoras   Float
+  desvioPadraoHoras Float
+  percentualNoPrazo Float
+  // Período fora da janela de retenção: valor congelado, não é recalculado.
+  fechado           Boolean   @default(false)
+  atualizadoEm      DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@unique([trechoId, periodo, remetenteId])
+  @@index([remetenteId, periodo])
+  @@map("agregado_trecho")
+}
+
+// ---------------------------------------------------------------------------
+// Integração: chaves de API e webhooks
+// ---------------------------------------------------------------------------
+
+model ChaveApi {
+  id            String      @id @default(uuid()) @db.Uuid
+  userId        String      @db.Uuid
+  user          User        @relation("ChaveDono", fields: [userId], references: [id], onDelete: Cascade)
+  nome          String
+  // SHA-256 da chave completa. O segredo em claro nunca é gravado.
+  hash          String      @unique
+  prefixo       String      @unique
+  escopo        EscopoChave
+  ativa         Boolean     @default(true)
+  ultimoUsoEm   DateTime?   @db.Timestamptz(3)
+  criadaEm      DateTime    @default(now()) @db.Timestamptz(3)
+  revogadaEm    DateTime?   @db.Timestamptz(3)
+  revogadaPorId String?     @db.Uuid
+  revogadaPor   User?       @relation("ChaveRevogadaPor", fields: [revogadaPorId], references: [id], onDelete: SetNull)
+
+  @@index([userId, criadaEm])
+  @@map("chave_api")
+}
+
+model Webhook {
+  id       String   @id @default(uuid()) @db.Uuid
+  userId   String   @db.Uuid
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  url      String
+  eventos  String[]
+  segredo  String
+  ativo    Boolean  @default(true)
+  criadoEm DateTime @default(now()) @db.Timestamptz(3)
+
+  entregas EntregaWebhook[]
+
+  @@index([userId])
+  @@map("webhook")
+}
+
+model EntregaWebhook {
+  id             String    @id @default(uuid()) @db.Uuid
+  webhookId      String    @db.Uuid
+  webhook        Webhook   @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+  evento         String
+  // Identificador estável do evento de negócio, para idempotência no receptor.
+  eventoId       String
+  payload        Json
+  tentativa      Int
+  codigoResposta Int?
+  corpoResposta  String?
+  duracaoMs      Int?
+  sucesso        Boolean   @default(false)
+  entregueEm     DateTime? @db.Timestamptz(3)
+  criadaEm       DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([webhookId, criadaEm])
+  @@map("entrega_webhook")
+}

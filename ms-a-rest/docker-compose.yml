@@ -1,0 +1,54 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ws10
+    ports:
+      - "${DB_PORTA_HOST:-5434}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ws10"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    environment: &app-env
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/ws10?schema=public
+      PORT: 3000
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-troque-este-segredo-de-desenvolvimento-ws10}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost:3000}
+      TOLERANCIA_RELOGIO_SEGUNDOS: ${TOLERANCIA_RELOGIO_SEGUNDOS:-300}
+      LIMITE_ATRASO_CHEGADA_HORAS: ${LIMITE_ATRASO_CHEGADA_HORAS:-6}
+      VARREDURA_INTERVALO_SEGUNDOS: ${VARREDURA_INTERVALO_SEGUNDOS:-60}
+      CONSOLIDACAO_INTERVALO_MINUTOS: ${CONSOLIDACAO_INTERVALO_MINUTOS:-60}
+      RETENCAO_EVENTOS_DIAS: ${RETENCAO_EVENTOS_DIAS:-180}
+      SEED_ON_START: ${SEED_ON_START:-true}
+    ports:
+      - "${PORT:-3000}:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  # Mesma imagem, outro processo. Só sobe depois que a API aplicou as migrations.
+  worker:
+    build: .
+    command: ["node", "src/worker.js"]
+    environment: *app-env
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:
